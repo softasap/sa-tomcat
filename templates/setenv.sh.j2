@@ -1,0 +1,10 @@
+#!/bin/sh
+# ANSIBLE MANAGED — sa-tomcat
+# catalina.sh sources bin/setenv.sh when present: the tarball-layout hook
+# for JAVA_HOME / JAVA_OPTS (deb uses /etc/default/tomcatX, EL tomcat.conf).
+
+export JAVA_HOME="{{ tomcat_java_home }}"
+export JAVA_OPTS="{{ tomcat_java_opts }}"
+{% if tomcat_catalina_opts | default('', true) | length > 0 %}
+export CATALINA_OPTS="{{ tomcat_catalina_opts }}"
+{% endif %}

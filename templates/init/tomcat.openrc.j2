@@ -1,0 +1,39 @@
+#!/sbin/openrc-run
+# OpenRC service for Apache Tomcat (alpine / non-systemd platforms).
+# Wraps catalina.sh in daemonized mode as the tomcat user (su -l shape
+# proven by sa-solr; the supervise-daemon/command_user variant exits
+# silently on this stack). CATALINA_PID makes stop()/status() reliable.
+
+NAME="Apache Tomcat"
+TOMCAT_USER="{{ tomcat_user }}"
+TOMCAT_HOME="{{ tomcat_home }}"
+TOMCAT_PID="{{ tomcat_home }}/temp/tomcat.pid"
+
+depend() {
+    need net
+    after firewall
+}
+
+start() {
+    ebegin "Starting ${NAME}"
+    # catalina.sh daemonizes itself; stdout goes to logs/catalina.out
+    su -l "${TOMCAT_USER}" -s /bin/sh \
+        -c "CATALINA_PID='${TOMCAT_PID}' ${TOMCAT_HOME}/bin/catalina.sh start"
+    eend $?
+}
+
+stop() {
+    ebegin "Stopping ${NAME}"
+    su -l "${TOMCAT_USER}" -s /bin/sh \
+        -c "CATALINA_PID='${TOMCAT_PID}' ${TOMCAT_HOME}/bin/catalina.sh stop"
+    eend $?
+}
+
+status() {
+    if [ -f "${TOMCAT_PID}" ] && kill -0 "$(cat "${TOMCAT_PID}")" 2> /dev/null; then
+        echo "${NAME} is running"
+        return 0
+    fi
+    echo "${NAME} is not running"
+    return 3
+}

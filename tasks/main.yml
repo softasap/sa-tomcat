@@ -1,6 +1,43 @@
 ---
 # tasks file for sa-tomcat
-  - include: tasks_java.yml
-    when: option_install_java
 
-  - include: tasks_tomcat.yml
+- name: Tomcat | Resolve the per-platform tomcat version
+  ansible.builtin.set_fact:
+    tomcat_v: "{{ tomcat_version_resolved }}"
+
+- name: Tomcat | Resolve the platform layout
+  # Debian/Ubuntu: /usr/share/tomcatX home, /var/lib/tomcatX base,
+  #   /etc/tomcatX conf, /etc/default/tomcatX env, service tomcatX.
+  # EL:            /usr/share/tomcat home, /var/lib/tomcat base,
+  #   /etc/tomcat conf, /etc/tomcat/tomcat.conf env, service tomcat.
+  # Alpine:        official tarball under /opt/tomcat, env via
+  #   bin/setenv.sh, OpenRC service tomcat.
+  ansible.builtin.set_fact:
+    tomcat_is_alpine: "{{ ansible_os_family == 'Alpine' }}"
+    tomcat_is_deb: "{{ ansible_os_family == 'Debian' }}"
+    tomcat_is_redhat: "{{ ansible_os_family == 'RedHat' }}"
+    tomcat_user: tomcat
+    tomcat_group: tomcat
+    tomcat_service: "{{ 'tomcat' if ansible_os_family in ['Alpine', 'RedHat'] else 'tomcat' ~ tomcat_v }}"
+    tomcat_home: "{{ '/opt/tomcat' if ansible_os_family == 'Alpine' else '/usr/share/tomcat' ~ (tomcat_v if ansible_os_family == 'Debian' else '') }}"
+    tomcat_base: "{{ '/opt/tomcat' if ansible_os_family == 'Alpine' else '/var/lib/tomcat' ~ (tomcat_v if ansible_os_family == 'Debian' else '') }}"
+    tomcat_conf_dir: "{{ '/opt/tomcat/conf' if ansible_os_family == 'Alpine' else ('/etc/tomcat' ~ (tomcat_v if ansible_os_family == 'Debian' else '')) }}"
+    tomcat_webapps: "{{ ('/opt/tomcat' if ansible_os_family == 'Alpine' else '/var/lib/tomcat' ~ (tomcat_v if ansible_os_family == 'Debian' else '')) ~ '/webapps' }}"
+    tomcat_opts_file: "{{ '/opt/tomcat/bin/setenv.sh' if ansible_os_family == 'Alpine' else ('/etc/default/tomcat' ~ (tomcat_v if ansible_os_family == 'Debian' else '') if ansible_os_family == 'Debian' else '/etc/tomcat/tomcat.conf') }}"
+
+- name: Tomcat | Install java runtime
+  ansible.builtin.include_tasks: tasks_java.yml
+  when: option_install_java
+
+- name: Tomcat | Detect java home (replaces the legacy jrunscript probe — works without a JDK)
+  ansible.builtin.command: readlink -f /usr/bin/java
+  changed_when: false
+  register: tomcat_java_bin
+
+- name: Tomcat | Record java home unless overridden
+  ansible.builtin.set_fact:
+    tomcat_java_home: "{{ tomcat_java_bin.stdout | regex_replace('/bin/java$', '') }}"
+  when: not tomcat_java_home | default('')
+
+- name: Tomcat | Install tomcat
+  ansible.builtin.include_tasks: "{{ 'tasks_tomcat_alpine.yml' if tomcat_is_alpine | bool else 'tasks_tomcat.yml' }}"

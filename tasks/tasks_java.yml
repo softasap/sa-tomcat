@@ -1,63 +1,34 @@
 ---
-  - block:
+# Java runtime. Distro-tracked per the family map in defaults/main.yml
+# (java 21 — satisfies every current tomcat line's floor).
+# The generic/alpine319 box is 3.18-based while claiming 3.19: it pins
+# stale v3.18 apk repos where the newest JDK is 17. Align the mirror URLs
+# with the INSTALLED release before installing — no-op on honest boxes.
+- name: Java | Align apk repos with the installed alpine release
+  ansible.builtin.replace:
+    path: /etc/apk/repositories
+    regexp: '/alpine/v([0-9.]+)/'
+    replace: '/alpine/v{{ ansible_distribution_version.split(".")[0:2] | join(".") }}/'
+  register: tomcat_apk_repos
+  when: ansible_os_family == 'Alpine'
+  become: true
+  tags:
+    - java
 
-    - block:
+- name: Java | Refresh apk index after repo alignment
+  community.general.apk:
+    update_cache: true
+  when:
+    - ansible_os_family == 'Alpine'
+    - tomcat_apk_repos.changed
+  become: true
+  tags:
+    - java
 
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "java-1.8.0-openjdk"
-            java_version: 8
-
-      when: ansible_distribution == 'Fedora'
-
-    - block:
-
-        - name: Set 7 defaults
-          set_fact:
-            java_package: "java-1.7.0-openjdk"
-            java_version: 7
-          when: ansible_distribution_version.split('.')[0] in ['6']
-
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "java-1.8.0-openjdk"
-            java_version: 8
-          when: ansible_distribution_version.split('.')[0] in ['7']
-
-      when: ansible_os_family == 'RedHat'
-
-    - block:
-
-        - name: Set 7 defaults
-          set_fact:
-            java_package: "openjdk-7-jdk"
-            java_version: 7
-          when: ansible_distribution_version.split('.')[0] in ['12', '14']
-
-        - name: Set 8 defaults
-          set_fact:
-            java_package: "openjdk-8-jdk"
-            java_version: 8
-          when: ansible_distribution_version.split('.')[0] in ['16']
-
-        - name: Set 11 defaults
-          set_fact:
-            java_package: "openjdk-11-jdk"
-            java_version: 11
-            tomcat_version: 9
-          when: ansible_distribution_version.split('.')[0] in ['18']
-
-      when: ansible_os_family == 'Debian' and ansible_distribution == 'Ubuntu'
-
-    when: java_package is not defined
-
-  - name: Java | Install package
-    package:
-      name: "{{ java_package }}"
-      state: present
-    become: yes
-    tags:
-      - java
-
-
-
+- name: Java | Install java package
+  ansible.builtin.package:
+    name: "{{ java_package }}"
+    state: present
+  become: true
+  tags:
+    - java
