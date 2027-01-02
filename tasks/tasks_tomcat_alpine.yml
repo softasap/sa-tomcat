@@ -1,0 +1,203 @@
+---
+# Official-tarball Tomcat path for hosts without a distro tomcat package.
+# Alpine (checked v3.19, main AND community) ships no tomcat servlet
+# container (only tomcat-native), so this mirrors what the deb/EL
+# packages provide: pinned upstream tarball + sha512 sidecar verified at
+# install time, dedicated user, tightened tree, OpenRC unit.
+
+- name: Tomcat | Create tomcat system group
+  ansible.builtin.group:
+    name: "{{ tomcat_group }}"
+    system: true
+  become: true
+
+# busybox adduser -S does not create a same-name group (user lands in
+# nogroup), so the group is created explicitly above.
+- name: Tomcat | Create tomcat system user
+  ansible.builtin.user:
+    name: "{{ tomcat_user }}"
+    system: true
+    group: "{{ tomcat_group }}"
+    shell: /bin/sh
+    home: /opt/tomcat
+    create_home: false
+  become: true
+
+- name: Tomcat | Create download dir
+  ansible.builtin.file:
+    path: "{{ tomcat_tarball_download_dir }}"
+    state: directory
+    mode: "0755"
+  become: true
+
+- name: Tomcat | Fetch the published sha512 sidecar
+  ansible.builtin.get_url:
+    url: "{{ tomcat_tarball_base_url }}/v{{ tomcat_tarball_version }}/bin/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz.sha512"
+    dest: "{{ tomcat_tarball_download_dir }}/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz.sha512"
+    mode: "0644"
+  register: tomcat_sha512_fetch
+  until: tomcat_sha512_fetch is succeeded
+  retries: 3
+  delay: 10
+  become: true
+
+- name: Tomcat | Read the sha512 checksum
+  # sidecar format: "<hex> *<filename>" — the digest is the first token
+  ansible.builtin.slurp:
+    src: "{{ tomcat_tarball_download_dir }}/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz.sha512"
+  register: tomcat_sha512_raw
+  become: true
+
+- name: Tomcat | Extract checksum digest
+  ansible.builtin.set_fact:
+    tomcat_sha512: "{{ tomcat_sha512_raw.content | b64decode | trim | split(' ') | first }}"
+
+- name: Tomcat | Stat the installed tree
+  ansible.builtin.stat:
+    path: "{{ tomcat_home }}/bin/catalina.sh"
+  register: tomcat_tree
+
+# INSTALL part — guarded by presence (a re-run with the tree in place
+# skips straight to the config/service ensure below, which always runs
+# and self-heals). mirrors the deb/EL package install semantics.
+- name: Tomcat | Unpack and stage the distribution
+  when: not tomcat_tree.stat.exists
+  block:
+
+    - name: Tomcat | Download the distribution (checksum-verified)
+      ansible.builtin.get_url:
+        url: "{{ tomcat_tarball_base_url }}/v{{ tomcat_tarball_version }}/bin/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz"
+        dest: "{{ tomcat_tarball_download_dir }}/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz"
+        checksum: "sha512:{{ tomcat_sha512 }}"
+        mode: "0644"
+      register: tomcat_tarball_fetch
+      until: tomcat_tarball_fetch is succeeded
+      retries: 3
+      delay: 10
+      become: true
+
+    - name: Tomcat | Extract distribution
+      ansible.builtin.unarchive:
+        src: "{{ tomcat_tarball_download_dir }}/apache-tomcat-{{ tomcat_tarball_version }}.tar.gz"
+        dest: /opt/
+        remote_src: true
+      become: true
+
+    # Tighten permissions like a package would (root-owned tree; only the
+    # runtime-writable subdirs below are chowned to the tomcat user).
+    # find -exec (no pipes: busybox-safe, no shell needed).
+    - name: Tomcat | Normalize install tree permissions
+      ansible.builtin.shell: |
+        chown -R root:root "/opt/apache-tomcat-{{ tomcat_tarball_version }}"
+        find "/opt/apache-tomcat-{{ tomcat_tarball_version }}" -type d -exec chmod 0755 {} +
+        find "/opt/apache-tomcat-{{ tomcat_tarball_version }}" -type f -exec chmod 0644 {} +
+        chmod 0755 "/opt/apache-tomcat-{{ tomcat_tarball_version }}/bin"/*
+      args:
+        executable: /bin/sh
+      changed_when: false
+      become: true
+
+    - name: Tomcat | Install version symlink
+      ansible.builtin.file:
+        src: "/opt/apache-tomcat-{{ tomcat_tarball_version }}"
+        dest: "{{ tomcat_home }}"
+        state: link
+        force: true
+      become: true
+
+# ---- config (mirror of the tasks_tomcat.yml config block) ----
+
+- name: Tomcat | Chown runtime-writable subdirs to the tomcat user
+  ansible.builtin.file:
+    path: "{{ tomcat_home }}/{{ item }}"
+    state: directory
+    owner: "{{ tomcat_user }}"
+    group: "{{ tomcat_group }}"
+    mode: "0755"
+  become: true
+  loop:
+    - conf
+    - logs
+    - temp
+    - webapps
+    - work
+
+- name: Tomcat | Enable Tomcat system user to re-deploy to root context (/)
+  ansible.builtin.file:
+    path: "{{ tomcat_webapps }}/ROOT"
+    state: directory
+    owner: "{{ tomcat_user }}"
+    group: "{{ tomcat_group }}"
+    mode: "0755"
+  become: true
+
+- name: Tomcat | Update Tomcat's server.xml
+  ansible.builtin.template:
+    src: templates/server.xml.j2
+    dest: "{{ tomcat_conf_dir }}/server.xml"
+    owner: root
+    group: "{{ tomcat_group }}"
+    mode: "0644"
+  become: true
+  notify:
+    - Restart tomcat
+
+- name: Tomcat | Update Tomcat's tomcat-users.xml
+  ansible.builtin.template:
+    src: templates/tomcat-users.xml.j2
+    dest: "{{ tomcat_conf_dir }}/tomcat-users.xml"
+    owner: root
+    group: "{{ tomcat_group }}"
+    mode: "0640"
+  become: true
+  no_log: true
+  notify:
+    - Restart tomcat
+
+- name: Tomcat | Configure bin/setenv.sh (JAVA_HOME + JAVA_OPTS)
+  # catalina.sh sources bin/setenv.sh when present — the clean hook point
+  # for env vars on a tarball layout (deb uses /etc/default, EL tomcat.conf)
+  ansible.builtin.template:
+    src: templates/setenv.sh.j2
+    dest: "{{ tomcat_home }}/bin/setenv.sh"
+    owner: root
+    group: "{{ tomcat_group }}"
+    mode: "0644"
+  become: true
+  notify:
+    - Restart tomcat
+
+- name: Tomcat | The bundled manager app IS the admin webapp on the tarball path
+  ansible.builtin.debug:
+    msg: "option_tomcat_admin_install/user_install/native_install and the JDBC options are distro-package options and have no tarball equivalent (manager app is bundled); see README"
+  when: option_tomcat_admin_install | bool or option_tomcat_user_install | bool or option_tomcat_native_install | bool or option_tomcat_mysql_jbdc_install | bool or option_tomcat_postgresql_jbdc_install | bool
+
+- name: Tomcat | Configure OpenRC unit
+  ansible.builtin.template:
+    src: init/tomcat.openrc.j2
+    dest: "/etc/init.d/{{ tomcat_service }}"
+    owner: root
+    group: root
+    mode: "0755"
+  become: true
+
+- name: Tomcat | Enable tomcat at default runlevel
+  ansible.builtin.command: "rc-update add {{ tomcat_service }} default"
+  register: tomcat_rcupdate
+  changed_when: "'already installed' not in tomcat_rcupdate.stdout"
+  failed_when: tomcat_rcupdate.rc not in [0, 1]
+  become: true
+
+- name: Tomcat | Start tomcat
+  ansible.builtin.command: "rc-service {{ tomcat_service }} start"
+  register: tomcat_rcstart
+  # openrc writes the "already been started" warning to stderr
+  changed_when: "'already been started' not in (tomcat_rcstart.stdout ~ tomcat_rcstart.stderr)"
+  become: true
+
+- name: Tomcat | Wait for the HTTP connector
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: "{{ tomcat_port }}"
+    timeout: 300
+  become: true

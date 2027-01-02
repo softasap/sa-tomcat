@@ -23,6 +23,9 @@
   NOTE:  By default, no user is included in the "manager-gui" role required
   to operate the "/manager/html" web application.  If you wish to use this app,
   you must define such a user - the username and password are arbitrary.
+  Rendered by sa-tomcat; roles use the tomcat comma-separated string format,
+  e.g. roles: "manager-gui,admin-gui". Passwords must be pre-hashed with
+  digest.sh for production (see README).
 -->
 
 {% for user in tomcat_users %}

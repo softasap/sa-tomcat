@@ -1,0 +1,269 @@
+---
+# Verify sa-tomcat. Beyond presence/layout this runs the GOLD round-trip:
+# deploy a real JSP webapp with a unique token, GET it through the HTTP
+# connector, restart the service and prove the app still serves the same
+# content, then round-trip the manager app auth (configured users work,
+# anonymous is rejected with 401).
+- name: Verify sa-tomcat installation
+  hosts: all
+  gather_facts: true
+  become: true
+
+  pre_tasks:
+    - name: Verify | Load role defaults for the version pins
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../../defaults/main.yml"
+
+    - name: Verify | Resolve platform layout (mirrors the role's facts)
+      ansible.builtin.set_fact:
+        tomcat_v: "{{ tomcat_version_resolved }}"
+        tomcat_is_alpine: "{{ ansible_os_family == 'Alpine' }}"
+        tomcat_is_deb: "{{ ansible_os_family == 'Debian' }}"
+        tomcat_user: tomcat
+        tomcat_group: tomcat
+        tomcat_service: "{{ 'tomcat' if ansible_os_family in ['Alpine', 'RedHat'] else 'tomcat' ~ tomcat_version_resolved }}"
+        tomcat_home: "{{ '/opt/tomcat' if ansible_os_family == 'Alpine' else '/usr/share/tomcat' ~ (tomcat_version_resolved if ansible_os_family == 'Debian' else '') }}"
+        tomcat_webapps: "{{ ('/opt/tomcat' if ansible_os_family == 'Alpine' else '/var/lib/tomcat' ~ (tomcat_version_resolved if ansible_os_family == 'Debian' else '')) ~ '/webapps' }}"
+        tomcat_conf_dir: "{{ '/opt/tomcat/conf' if ansible_os_family == 'Alpine' else ('/etc/tomcat' ~ (tomcat_version_resolved if ansible_os_family == 'Debian' else '')) }}"
+        # java floor per tomcat line: 9 -> 8, 10.1 -> 11, 11 -> 17
+        tomcat_java_floor: "{{ {'9': 8, '10': 11, '11': 17}[tomcat_version_resolved | string] }}"
+
+    - name: Verify | Display expected versions
+      ansible.builtin.debug:
+        msg: "expecting tomcat {{ tomcat_v if not tomcat_is_alpine | bool else tomcat_tarball_version }} (tarball {{ tomcat_tarball_version }}), java >= {{ tomcat_java_floor }} on {{ ansible_distribution }} {{ ansible_distribution_version }} ({{ ansible_os_family }}, {{ ansible_service_mgr }})"
+
+  tasks:
+    - name: Verify | Collect package facts
+      ansible.builtin.package_facts:
+
+    - name: Verify | Assert installed tomcat package matches the resolved major (deb/EL)
+      when: not tomcat_is_alpine | bool
+      vars:
+        expected_pkg: "{{ 'tomcat' if not tomcat_is_deb | bool else 'tomcat' ~ tomcat_v }}"
+      ansible.builtin.assert:
+        that:
+          - expected_pkg in ansible_facts.packages
+        fail_msg: "package {{ expected_pkg }} not installed (have: {{ ansible_facts.packages.keys() | select('search', 'tomcat') | list }})"
+        success_msg: "{{ expected_pkg }} {{ ansible_facts.packages[expected_pkg][0].version }} installed"
+
+    - name: Verify | Report installed tomcat version (deb/EL distro-tracked)
+      when: not tomcat_is_alpine | bool
+      vars:
+        expected_pkg: "{{ 'tomcat' if not tomcat_is_deb | bool else 'tomcat' ~ tomcat_v }}"
+      ansible.builtin.debug:
+        msg: "{{ expected_pkg }} -> {{ ansible_facts.packages[expected_pkg][0].version }}"
+
+    - name: Verify | Installed tomcat version matches the pinned tarball (alpine)
+      when: tomcat_is_alpine | bool
+      ansible.builtin.command: "{{ tomcat_home }}/bin/version.sh"
+      changed_when: false
+      register: tomcat_version_report
+
+    - name: Verify | Assert tarball tomcat version (alpine)
+      when: tomcat_is_alpine | bool
+      ansible.builtin.assert:
+        that:
+          - tomcat_version_report.stdout is contains(tomcat_tarball_version)
+        fail_msg: "version.sh reports no {{ tomcat_tarball_version }}: {{ tomcat_version_report.stdout | trim }}"
+        success_msg: "tarball tomcat {{ tomcat_tarball_version }} verified"
+
+    - name: Verify | java runs and meets the tomcat line floor
+      ansible.builtin.command: java -version
+      changed_when: false
+      register: tomcat_java_version
+
+    - name: Verify | Extract the java major version
+      # stderr line: openjdk version "21.0.6" ... → 'version "21' → '21'
+      ansible.builtin.set_fact:
+        java_major: "{{ tomcat_java_version.stderr | regex_search('version \"[0-9]+') | regex_replace('[^0-9]', '') }}"
+
+    - name: Verify | Assert java major >= the line floor
+      ansible.builtin.assert:
+        that:
+          - java_major | int >= tomcat_java_floor | int
+        fail_msg: "java below the tomcat {{ tomcat_v }} floor ({{ tomcat_java_floor }}): {{ tomcat_java_version.stderr | trim }}"
+        success_msg: "java floor satisfied (>= {{ tomcat_java_floor }}): java {{ java_major }}"
+
+    - name: Verify | Stat layout paths
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: tomcat_layout
+      loop:
+        - "{{ tomcat_conf_dir }}/server.xml"
+        - "{{ tomcat_conf_dir }}/tomcat-users.xml"
+        - "{{ tomcat_webapps }}"
+        - "{{ tomcat_webapps }}/ROOT"
+
+    - name: Verify | Assert layout exists
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+        fail_msg: "{{ item.item }} is missing"
+        success_msg: "{{ item.item }} exists"
+      loop: "{{ tomcat_layout.results }}"
+
+    - name: Verify | systemd platforms | service is enabled and active
+      when: ansible_service_mgr == 'systemd'
+      block:
+        - name: Verify | Collect service facts
+          ansible.builtin.service_facts:
+
+        - name: Verify | Assert tomcat service enabled
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(tomcat_service ~ '.service')].status == 'enabled'
+            fail_msg: "{{ tomcat_service }}.service is not enabled"
+            success_msg: "{{ tomcat_service }}.service is enabled"
+
+        - name: Verify | Assert tomcat service active
+          ansible.builtin.assert:
+            that:
+              - ansible_facts.services[(tomcat_service ~ '.service')].state == 'running'
+            fail_msg: "{{ tomcat_service }}.service is not running"
+            success_msg: "{{ tomcat_service }}.service is running"
+
+    - name: Verify | OpenRC platforms | service is started and scheduled
+      when: ansible_service_mgr != 'systemd'
+      block:
+        - name: Verify | rc-service status
+          ansible.builtin.command: "rc-service {{ tomcat_service }} status"
+          changed_when: false
+          register: tomcat_rcstatus
+
+        - name: Verify | Assert openrc service started
+          ansible.builtin.assert:
+            that:
+              - tomcat_rcstatus.rc == 0
+            fail_msg: "{{ tomcat_service }} openrc status rc={{ tomcat_rcstatus.rc }} ({{ tomcat_rcstatus.stdout }})"
+            success_msg: "{{ tomcat_service }} openrc service is started"
+
+        - name: Verify | Assert tomcat scheduled at default runlevel
+          ansible.builtin.command: "rc-update show default"
+          changed_when: false
+          register: tomcat_rcupdate_show
+
+        - name: Verify | Assert runlevel entry
+          ansible.builtin.assert:
+            that:
+              - tomcat_rcupdate_show.stdout is contains(tomcat_service)
+            fail_msg: "{{ tomcat_service }} not in default runlevel"
+            success_msg: "{{ tomcat_service }} in default runlevel"
+
+    - name: Verify | HTTP liveness on the ROOT app
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ tomcat_port }}/"
+        status_code: 200
+      register: tomcat_http
+
+    # ---- GOLD round-trip: deploy -> serve -> restart -> survive -> auth ----
+
+    - name: Verify | GOLD | Unique payload for this host
+      ansible.builtin.set_fact:
+        gold_token: "tomcatgold{{ 100000000 | random }}"
+
+    - name: Verify | GOLD | Deploy a minimal JSP webapp
+      # molecule-only verification payload: WAR/JSP deployment is not part
+      # of the role's legacy functionality (documented in the migration
+      # report); the gold app proves the container executes JSPs end-to-end.
+      block:
+        - name: Verify | GOLD | Create the webapp directory
+          ansible.builtin.file:
+            path: "{{ tomcat_webapps }}/gold"
+            state: directory
+            owner: "{{ tomcat_user if tomcat_is_alpine | bool else 'root' }}"
+            group: "{{ tomcat_group }}"
+            mode: "0755"
+          become: true
+
+        - name: Verify | GOLD | Write the gold index.jsp
+          ansible.builtin.copy:
+            dest: "{{ tomcat_webapps }}/gold/index.jsp"
+            content: |
+              <%@ page contentType="text/html;charset=UTF-8" %>
+              <html><body>sa-tomcat GOLD app. token={{ gold_token }} evaluated=<%= 1+1 %></body></html>
+            mode: "0644"
+          become: true
+
+    - name: Verify | GOLD | GET the deployed app (JSP compiled and served)
+      # the `<%= 1+1 %>` expression must come back evaluated to 2: proves
+      # jasper actually executed the page (a static file would differ)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ tomcat_port }}/gold/"
+        status_code: 200
+        return_content: true
+      register: gold_get
+      # autodeploy scan picks the new webapp up within seconds
+      retries: 12
+      delay: 10
+      until:
+        - gold_get.status == 200
+        - gold_token in (gold_get.content | default(''))
+
+    - name: Verify | GOLD | Assert the served content matches the control-side payload
+      ansible.builtin.assert:
+        that:
+          - gold_get.content is contains('token=' ~ gold_token)
+          - gold_get.content is contains('evaluated=2')
+        fail_msg: "gold app content mismatch: {{ gold_get.content | default(gold_get.status) }}"
+        success_msg: "gold app served with token {{ gold_token }} (JSP evaluated)"
+
+    - name: Verify | Restart tomcat (survival check)
+      ansible.builtin.service:
+        name: "{{ tomcat_service }}"
+        state: restarted
+      when: ansible_service_mgr == 'systemd'
+
+    - name: Verify | Restart tomcat via OpenRC (survival check)
+      ansible.builtin.command: "rc-service {{ tomcat_service }} restart"
+      changed_when: true
+      when: ansible_service_mgr != 'systemd'
+
+    - name: Verify | Wait for tomcat to come back
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: "{{ tomcat_port }}"
+        timeout: 300
+
+    - name: Verify | GOLD | Re-query after restart
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ tomcat_port }}/gold/"
+        status_code: 200
+        return_content: true
+      register: gold_get_after_restart
+      # the connector may accept connections before webapps are re-deployed
+      retries: 12
+      delay: 10
+      until:
+        - gold_get_after_restart.status == 200
+        - gold_token in (gold_get_after_restart.content | default(''))
+
+    - name: Verify | GOLD | Assert the app survived the restart
+      ansible.builtin.assert:
+        that:
+          - gold_get_after_restart.content is contains('token=' ~ gold_token)
+          - gold_get_after_restart.content is contains('evaluated=2')
+        fail_msg: "gold app did not survive the service restart"
+        success_msg: "app + content survived the service restart"
+
+    - name: Verify | GOLD | Manager app rejects anonymous access
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ tomcat_port }}/manager/html"
+        status_code: 401
+      register: gold_manager_anon
+
+    - name: Verify | GOLD | Manager app authenticates the configured user
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ tomcat_port }}/manager/html"
+        url_username: goldadmin
+        url_password: "G0ldPass!2026"
+        status_code: 200
+        return_content: true
+      register: gold_manager_auth
+
+    - name: Verify | GOLD | Assert manager round-trip
+      ansible.builtin.assert:
+        that:
+          - gold_manager_auth.status == 200
+          - gold_manager_auth.content is contains('Apache Tomcat')
+        fail_msg: "manager auth round-trip failed ({{ gold_manager_auth.status }})"
+        success_msg: "manager app reachable with the configured tomcat_users credentials"

@@ -1,0 +1,5 @@
+---
+roles:
+  - name: softasap.sa-tomcat
+    src: https://github.com/softasap/sa-tomcat.git
+    version: master
