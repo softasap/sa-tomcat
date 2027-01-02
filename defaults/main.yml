@@ -4,31 +4,89 @@
   root_dir: "{{ role_path }}"
   role_dir: "{{ role_path }}"
 
-  java_version: 8
   option_install_java: false
 
-  tomcat_version: "{{ java_version }}"
+  # ------------------------------------------------------------------
+  # Version policy (§2i, boilerplate migration 2026-12-30).
+  # The legacy `tomcat_version: "{{ java_version }}"` coupling is gone.
+  # Tomcat and java now resolve from explicit per-platform maps below;
+  # an explicit tomcat_version override still wins (e.g. tomcat_version: 11
+  # on Debian 13, where both tomcat10 10.1.60 and tomcat11 11.0.22 ship).
+  # Distros tracked here (verified live 2026-12-30):
+  #   ubuntu 24.04 universe : tomcat10 10.1.16   (java floor 11)
+  #   debian 13             : tomcat10 10.1.60   (+tomcat11 11.0.22 optional)
+  #   rocky 9 appstream     : tomcat9  9.0.123   (only line el9 ships)
+  # Alpine ships NO tomcat package (main or community, checked v3.19) —
+  # it takes the official-tarball path with sha512 verification.
+  # ------------------------------------------------------------------
+  tomcat_version: ""
+  tomcat_version_map:
+    default: "10"
+    Debian: "10"
+    Ubuntu: "10"
+    RedHat: "9"
+  # resolved per platform (empty tomcat_version = map wins)
+  tomcat_version_resolved: >-
+    {{ tomcat_version if tomcat_version
+       else (tomcat_version_map[ansible_os_family] | default(tomcat_version_map['default'])) }}
+
+  # Alpine only: official Apache tarball line + version. 10.1.x is the
+  # current stable line (11.0.x newest; verified live 2026-12-30 on
+  # tomcat.apache.org/whichversion.html). The .sha512 sidecar published
+  # next to the artifact is fetched at install time — no stale pin.
+  tomcat_tarball_version: "10.1.63"
+  tomcat_tarball_base_url: "https://downloads.apache.org/tomcat/tomcat-10"
+  # Alternative: https://archive.apache.org/dist/tomcat/tomcat-10
+  tomcat_tarball_download_dir: /tmp/tomcat
+
+  # Java floor per tomcat line: 9 -> 8, 10.1 -> 11, 11 -> 17. The role
+  # installs java 21 everywhere (distro-tracked; satisfies every current
+  # line). Java stays distro-tracked — no pinned JDK downloads. Alpine
+  # needs the explicit openjdk21-jre-headless package (the virtual
+  # java-jre name can resolve an older JDK on the stale-repo 3.18-based
+  # generic/alpine319 box).
+  java_packages:
+    Debian: openjdk-21-jdk
+    Ubuntu: openjdk-21-jdk
+    RedHat: java-21-openjdk
+    Suse: openjdk-21-jdk
+  java_package: "{{ 'openjdk21-jre-headless' if ansible_os_family == 'Alpine' else java_packages[ansible_os_family] | default('openjdk-21-jdk') }}"
+
   tomcat_users: []
   tomcat_port: 8080
   tomcat_control_port: 8005
 
-  tomcat_catalina_home: "/usr/share/tomcat{{ tomcat_version }}"
-  tomcat_catalina_base: "/var/lib/tomcat{{ tomcat_version }}"
+  # AJP connector. Disabled by default (legacy template kept it commented
+  # out). When enabled it is Ghostcat-hardened per the modern AJP
+  # requirements (CVE-2020-1938): secretRequired=true + secret + bound to
+  # loopback + allowedRequestAttributesPattern. tomcat_ajp_secret is
+  # mandatory when enabling.
+  tomcat_ajp_enabled: false
+  tomcat_ajp_port: 8009
+  tomcat_ajp_secret: ""
+  tomcat_ajp_allowed_request_attributes: ".*"
 
-  tomcat_user: "tomcat{{ tomcat_version }}"
-
-  tomcat_java_opts: -Djava.awt.headless=true -Xmx2048m -XX:+UseConcMarkSweepGC
+  tomcat_java_opts: -Djava.awt.headless=true -Xmx2048m -XX:+UseG1GC
+  # legacy default ended with -XX:+UseConcMarkSweepGC — CMS was removed
+  # from the JVM in java 14, so the old flag crashes java 21 at start.
   tomcat_catalina_opts:
 
+  # Extra raw <GlobalNamingResources> content appended into server.xml.
   tomcat_global_naming_resources:
+
   tomcat_jvm_route:
 
-
+  # per-instance options (legacy)
   option_tomcat_admin_install: true
   option_tomcat_user_install: true
-  option_tomcat_native_install: true
-
+  # native/APR is now opt-in: the legacy default-true wired libtcnative-1
+  # plus an Ubuntu packaging-bug symlink hack (launchpad 1326255) for an
+  # 8.x-era connector stack; modern NIO does not need APR. When enabled,
+  # the Debian-family package + compatibility symlink are still provided.
+  option_tomcat_native_install: false
 
   option_tomcat_mysql_jbdc_install: false
   option_tomcat_postgresql_jbdc_install: false
-  tomcat_postgresql_jdbc_version: 9.4.1208
+  # legacy var tomcat_postgresql_jdbc_version (maven download) is gone —
+  # the driver now comes from the distro package (libpostgresql-jdbc-java
+  # / postgresql-jdbc), see tasks_tomcat.yml.

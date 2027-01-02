@@ -1,7 +1,13 @@
 ---
 # handlers file for sa-tomcat
 
-- name: restart tomcat
-  service: name="tomcat{{ tomcat_version }}" state=restarted  enabled=yes
-  become: yes
-  when: docker_test is not defined
+- name: Restart tomcat
+  ansible.builtin.service:
+    name: "{{ tomcat_service }}"
+    state: restarted
+    enabled: true
+  become: true
+  # legacy docker_test hook: skip restarts only where systemd is genuinely
+  # unavailable (no-systemd containers). Under the safe docker recipe the
+  # containers run real systemd, so config changes DO apply there.
+  when: docker_test is not defined or ansible_service_mgr == 'systemd'

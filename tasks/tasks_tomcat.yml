@@ -1,183 +1,211 @@
 ---
+# Tomcat install + config for distro-tracked platforms (Debian/Ubuntu apt,
+# EL dnf). Alpine takes tasks_tomcat_alpine.yml (official tarball + OpenRC).
+# The legacy task set was apt-only; package names stay parametrized by the
+# resolved tomcat version (tomcat10 / tomcat9 / tomcat11 override).
 
-  - name: Tomcat | Detect java home
-    shell: "jrunscript -e 'java.lang.System.out.println(java.lang.System.getProperty(\"java.home\"));'"
-    changed_when: False
-    register: auto_java_home
+- name: Tomcat | Install Tomcat packages (distro-tracked)
+  # EL: tomcat-webapps provides the ROOT/default webapp — the bare tomcat
+  # rpm ships none and / would 404
+  ansible.builtin.package:
+    name: "{{ ['tomcat', 'tomcat-webapps'] if tomcat_is_redhat | bool else ['tomcat' ~ tomcat_v ~ '-common', 'tomcat' ~ tomcat_v] }}"
+    state: present
+  become: true
 
-  - name: Detect tomcat java home
-    set_fact:
-      tomcat_java_home: "{{ auto_java_home.stdout }}"
-    when: tomcat_java_home is not defined
+- name: Tomcat | Install Tomcat Admin webapp package
+  ansible.builtin.package:
+    name: "{{ 'tomcat-admin-webapps' if tomcat_is_redhat | bool else 'tomcat' ~ tomcat_v ~ '-admin' }}"
+    state: present
+  become: true
+  when: option_tomcat_admin_install | bool
 
-  - name: Override version facts
-    set_fact:
-       tomcat_user: "tomcat"
-    when: tomcat_version in [ "9", 9 ]
+# tomcatX-user (Debian: tools to create private user instances) has no EL
+# equivalent — Debian-family only, as in the legacy role.
+- name: Tomcat | Install Tomcat User package
+  ansible.builtin.apt:
+    name: "tomcat{{ tomcat_v }}-user"
+    state: present
+  become: true
+  when:
+    - option_tomcat_user_install | bool
+    - tomcat_is_deb | bool
 
-  - name: Tomcat | Install Tomcat packages
-    apt:
-     pkg:
-      - libssl1.0.0
-      - libecj-java
-      - "libtomcat{{ tomcat_version }}-java"
-      - "tomcat{{ tomcat_version }}-common"
-      - "tomcat{{ tomcat_version }}"
-    become: yes
+- name: Tomcat | Install Tomcat Native Library (Debian family packages libtcnative-1 on noble and trixie)
+  ansible.builtin.package:
+    name: libtcnative-1
+    state: present
+  become: true
+  when:
+    - option_tomcat_native_install | bool
+    - tomcat_is_deb | bool
 
-  - name: Tomcat | Install Tomcat Admin package
-    apt: pkg="tomcat{{ tomcat_version }}-admin"
-    become: yes
-    when: option_tomcat_admin_install
+# Legacy compatibility symlink (launchpad/ubuntu bug 1326255 era): kept
+# generalized — the JVM's default java.library.path contains /usr/lib but
+# not the multiarch dir on some stacks. No-op once the link exists.
+- name: Tomcat | Native library compatibility symlink
+  ansible.builtin.file:
+    path: /usr/lib/libtcnative-1.so
+    src: /usr/lib/x86_64-linux-gnu/libtcnative-1.so
+    state: link
+  become: true
+  when:
+    - option_tomcat_native_install | bool
+    - tomcat_is_deb | bool
 
-  - name: Tomcat | Install Tomcat User package
-    apt: pkg="tomcat{{ tomcat_version }}-user"
-    become: yes
-    when: option_tomcat_user_install
+- name: Tomcat | Enable Tomcat system user to re-deploy to root context (/)
+  ansible.builtin.file:
+    path: "{{ tomcat_webapps }}/ROOT"
+    state: directory
+    owner: "{{ tomcat_user }}"
+    group: "{{ tomcat_group }}"
+    mode: "0755"
+  become: true
 
-  - name: Tomcat | Install Tomcat Native Library packages
-    apt:
-      pkg:
-        - libapr1
-        - libtcnative-1
-    become: yes
+- name: Tomcat | Update Tomcat's server.xml
+  # legacy only templated server.xml for tomcat 8; it is version-agnostic
+  # now and applies on every line (9/10/11)
+  ansible.builtin.template:
+    src: templates/server.xml.j2
+    dest: "{{ tomcat_conf_dir }}/server.xml"
+    owner: root
+    group: "{{ tomcat_group }}"
+    mode: "0644"
+  become: true
+  notify:
+    - Restart tomcat
 
-    when: option_tomcat_native_install
+- name: Tomcat | Update Tomcat's tomcat-users.xml
+  # no_log: the file carries the configured user passwords
+  ansible.builtin.template:
+    src: templates/tomcat-users.xml.j2
+    dest: "{{ tomcat_conf_dir }}/tomcat-users.xml"
+    owner: root
+    group: "{{ tomcat_group }}"
+    mode: "0640"
+  become: true
+  no_log: true
+  notify:
+    - Restart tomcat
 
-  # see https://bugs.launchpad.net/ubuntu/+source/tomcat-native/+bug/1326255 for details
-  - name: Tomcat | Fix Tomcat Native Library Ubuntu packaging bug
-    file:  path=/usr/lib/libtcnative-1.so src=/usr/lib/x86_64-linux-gnu/libtcnative-1.so state=link
-    become: yes
-    when: option_tomcat_native_install
+- name: Tomcat | Set Tomcat's JAVA_OPTS
+  ansible.builtin.lineinfile:
+    dest: "{{ tomcat_opts_file }}"
+    state: present
+    regexp: '^JAVA_OPTS=.*$'
+    line: 'JAVA_OPTS="{{ tomcat_java_opts }}"'
+    insertafter: '^#?\s*JAVA_OPTS=.*$'
+  become: true
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Enable Tomcat system user to re-deploy to root context (/)
-    file:
-      path: "/var/lib/tomcat{{ tomcat_version }}/webapps/ROOT"
-      state: directory
-      owner: "{{ tomcat_user }}"
-      group: "{{ tomcat_user }}"
-    become: yes
+- name: Tomcat | Set Tomcat's CATALINA_OPTS
+  # legacy bugfix: the empty-string default used to render
+  # CATALINA_OPTS="None" into the env file (var is defined but unset)
+  ansible.builtin.lineinfile:
+    dest: "{{ tomcat_opts_file }}"
+    state: present
+    regexp: '^CATALINA_OPTS=.*$'
+    line: 'CATALINA_OPTS="{{ tomcat_catalina_opts }}"'
+    insertafter: '^JAVA_OPTS=.*$'
+  become: true
+  when: tomcat_catalina_opts | default('', true) | length > 0
+  notify:
+    - Restart tomcat
 
+- name: Tomcat | Patch java home
+  ansible.builtin.lineinfile:
+    dest: "{{ tomcat_opts_file }}"
+    state: present
+    regexp: '^JAVA_HOME=.*$'
+    line: 'JAVA_HOME={{ tomcat_java_home }}'
+    insertafter: '^#?\s*JAVA_HOME=.*$'
+  become: true
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Update Tomcat's server.xml
-    template:
-      src: "{{ role_dir }}/templates/server.xml.j2"
-      dest: "/var/lib/tomcat{{ tomcat_version }}/conf/server.xml"
-    become: yes
-    when: tomcat_version == 8
-    notify:
-      - restart tomcat
+- name: Tomcat | Patch CATALINA_HOME (Debian env file, legacy behavior)
+  ansible.builtin.lineinfile:
+    dest: "{{ tomcat_opts_file }}"
+    state: present
+    regexp: '^CATALINA_HOME=.*$'
+    line: 'CATALINA_HOME={{ tomcat_catalina_home }}'
+    insertafter: '^#JAVA_HOME=.*$'
+  become: true
+  when: tomcat_is_deb | bool
+  vars:
+    tomcat_catalina_home: "/usr/share/tomcat{{ tomcat_v }}"
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Update Tomcat's tomcat-users.xml
-    template:
-       src: "{{ role_dir }}/templates/tomcat-users.xml.j2"
-       dest: "/var/lib/tomcat{{ tomcat_version }}/conf/tomcat-users.xml"
-    become: yes
-    notify:
-      - restart tomcat
+- name: Tomcat | Patch CATALINA_BASE (Debian env file, legacy behavior)
+  ansible.builtin.lineinfile:
+    dest: "{{ tomcat_opts_file }}"
+    state: present
+    regexp: '^CATALINA_BASE=.*$'
+    line: 'CATALINA_BASE={{ tomcat_catalina_base }}'
+    insertafter: '^#JAVA_HOME=.*$'
+  become: true
+  when: tomcat_is_deb | bool
+  vars:
+    tomcat_catalina_base: "/var/lib/tomcat{{ tomcat_v }}"
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Set Tomcat's JAVA_OPTS
-    lineinfile:
-      dest: "/etc/default/tomcat{{ tomcat_version }}"
-      state: present
-      regexp: '^JAVA_OPTS=.*$'
-      line: 'JAVA_OPTS="{{ tomcat_java_opts }}"'
-    become: yes
-    when: tomcat_java_opts is defined
-    notify:
-      - restart tomcat
+# MySQL JDBC: legacy pulled libmysql-java, which is gone from modern
+# Ubuntu/Debian. libmariadb-java is the distro's maintained drop-in JDBC
+# connector (same /usr/share/java alias pattern). EL ships no mariadb
+# JDBC package in appstream and alpine has none — skipped there.
+- name: Tomcat | Download MySQL JBDC Driver (Debian family, mariadb drop-in)
+  ansible.builtin.apt:
+    name: libmariadb-java
+    state: present
+  become: true
+  when:
+    - option_tomcat_mysql_jbdc_install | bool
+    - tomcat_is_deb | bool
 
-  - name: Tomcat | Set Tomcat's CATALINA_OPTS
-    lineinfile:
-      dest: "/etc/default/tomcat{{ tomcat_version }}"
-      state: present
-      regexp: '^CATALINA_OPTS=.*$'
-      line: 'CATALINA_OPTS="{{ tomcat_catalina_opts }}"'
-      insertafter: '^JAVA_OPTS=.*$'
-    become: yes
-    when: tomcat_catalina_opts is defined
-    notify:
-      - restart tomcat
+- name: Tomcat | Enable MySQL JBDC Driver
+  ansible.builtin.file:
+    path: "{{ tomcat_base }}/lib/mariadb-java-client.jar"
+    src: /usr/share/java/mariadb-java-client.jar
+    state: link
+  become: true
+  when:
+    - option_tomcat_mysql_jbdc_install | bool
+    - tomcat_is_deb | bool
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Patch java home
-    lineinfile:
-      dest: "/etc/default/tomcat{{ tomcat_version }}"
-      state: present
-      regexp: '^JAVA_HOME=.*$'
-      line: 'JAVA_HOME={{ tomcat_java_home }}'
-      insertafter: '^#JAVA_HOME=.*$'
-    become: yes
-    notify:
-      - restart tomcat
+# PostgreSQL JDBC: legacy downloaded a pinned jar (9.4.1208) over plain
+# http from search.maven.org — replaced by the distro driver package
+# (libpostgresql-jdbc-java / postgresql-jdbc 42.x) symlinked into the
+# common lib dir, which is where tomcat actually loads jars from (the
+# legacy task dropped the jar into CATALINA_BASE root, which is NOT on
+# the classpath).
+- name: Tomcat | Download PostgreSQL JBDC Driver (distro package)
+  ansible.builtin.package:
+    name: "{{ 'postgresql-jdbc' if tomcat_is_redhat | bool else 'libpostgresql-jdbc-java' }}"
+    state: present
+  become: true
+  when:
+    - option_tomcat_postgresql_jbdc_install | bool
+    - not (tomcat_is_alpine | bool)
 
-  - name: Tomcat | Patch CATALINA_HOME (/etc/default)
-    lineinfile:
-      dest: "/etc/default/tomcat{{ tomcat_version }}"
-      state: present
-      regexp: '^CATALINA_HOME=.*$'
-      line: 'CATALINA_HOME={{ tomcat_catalina_home }}'
-      insertafter: '^#JAVA_HOME=.*$'
-    become: yes
-    notify:
-      - restart tomcat
+- name: Tomcat | Enable PostgreSQL JBDC Driver
+  ansible.builtin.file:
+    path: "{{ tomcat_base }}/lib/postgresql.jar"
+    src: /usr/share/java/postgresql.jar
+    state: link
+  become: true
+  when:
+    - option_tomcat_postgresql_jbdc_install | bool
+    - not (tomcat_is_alpine | bool)
+  notify:
+    - Restart tomcat
 
-  - name: Tomcat | Patch CATALINA_BASE (/etc/default)
-    lineinfile:
-      dest: "/etc/default/tomcat{{ tomcat_version }}"
-      state: present
-      regexp: '^CATALINA_BASE=.*$'
-      line: 'CATALINA_BASE={{ tomcat_catalina_base }}'
-      insertafter: '^#JAVA_HOME=.*$'
-    become: yes
-    notify:
-      - restart tomcat
-
-  - name: Tomcat | Hakish lns
-    file: path="{{ tomcat_catalina_home }}/common" src="{{ tomcat_catalina_base }}/common"  state=link
-    when: tomcat_version == 7
-    become: yes
-    notify:
-      - restart tomcat
-
-  - name: Tomcat | Hakish lns
-    file: path="{{ tomcat_catalina_home }}/server" src="{{ tomcat_catalina_base }}/server"  state=link
-    when: tomcat_version == 7
-    become: yes
-    notify:
-      - restart tomcat
-
-  - name: Tomcat | Hakish lns
-    file: path="{{ tomcat_catalina_home }}/shared" src="{{ tomcat_catalina_base }}/shared"  state=link
-    become: yes
-    when: tomcat_version == 7
-    notify:
-      - restart tomcat
-
-  - name: Tomcat | Hakish lns
-    file: path="{{ tomcat_catalina_home }}/conf" src="{{ tomcat_catalina_base }}/conf"  state=link
-    become: yes
-    when: tomcat_version == 7
-    notify:
-      - restart tomcat
-
-
-  - name: Tomcat | Download MySQL JBDC Driver
-    apt:  name=libmysql-java
-    when: option_tomcat_mysql_jbdc_install
-    become: yes
-
-  - name: Tomcat | Enable MySQL JBDC Driver
-    file: path="{{ tomcat_catalina_base }}/mysql-connector-java.jar" src=/usr/share/java/mysql-connector-java.jar  state=link
-    when: option_tomcat_mysql_jbdc_install
-    become: yes
-    notify:
-      - restart tomcat
-
-  - name: Tomcat | Download PostgreSQL JBDC Driver
-    get_url:
-      url: http://search.maven.org/remotecontent?filepath=org/postgresql/postgresql/{{ tomcat_postgresql_jdbc_version }}/postgresql-{{ tomcat_postgresql_jdbc_version }}.jar
-      dest: "{{ tomcat_catalina_base }}"
-    become: yes
-    when: option_tomcat_postgresql_jbdc_install
-    notify:
-      - restart tomcat
+- name: Tomcat | Ensure service enabled and running
+  ansible.builtin.service:
+    name: "{{ tomcat_service }}"
+    state: started
+    enabled: true
+  become: true
